@@ -1,16 +1,718 @@
 name: Build APK
-on: [push]
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/rattib.yml']
+permissions:
+  contents: write
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.19.0'
-      - run: flutter pub get
-      - run: flutter build apk --release
-      - uses: actions/upload-artifact@v3
-        with:
-          name: app-release
-          path: build/app/outputs/flutter-apk/app-release.apk
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/com/zoom/rattib app/src/main/res/drawable
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "rattib"
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.zoom.rattib'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.zoom.rattib'
+              minSdk 26
+              targetSdk 34
+              versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER'))
+              versionName "1." + System.getenv('GITHUB_RUN_NUMBER')
+            }
+            signingConfigs { fixed {
+              storeFile file('../key.jks')
+              storePassword System.getenv('KSP')
+              keyAlias System.getenv('KA')
+              keyPassword System.getenv('KP')
+            } }
+            buildTypes { release { signingConfig signingConfigs.fixed } }
+            lint { checkReleaseBuilds false }
+          }
+          EOF
+          cat > app/src/main/res/drawable/icon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+            <path android:fillColor="#0F3D2E" android:pathData="M0,0h48v48h-48z"/>
+            <path android:fillColor="#D4AF37" android:pathData="M13,25l5,-5l5,5l12,-13l4,5l-16,18z"/>
+          </vector>
+          EOF
+          mkdir -p app/src/main/res/drawable-nodpi app/src/main/res/layout app/src/main/res/xml
+          if [ -f rattib-icon-512.png ]; then cp rattib-icon-512.png app/src/main/res/drawable-nodpi/appicon.png; else cp app/src/main/res/drawable/icon.xml app/src/main/res/drawable/appicon.xml; fi
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <TextView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/w" android:layout_width="match_parent" android:layout_height="match_parent" android:background="#E60F3D2E" android:textColor="#D4AF37" android:textSize="16sp" android:padding="12dp" android:gravity="center"/>
+          EOF
+          cat > app/src/main/res/xml/widget.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="180dp" android:minHeight="80dp" android:updatePeriodMillis="1800000" android:initialLayout="@layout/widget" android:resizeMode="horizontal|vertical"/>
+          EOF
+          cat > app/src/main/java/com/zoom/rattib/Wg.java <<'EOF'
+          package com.zoom.rattib;
+          import android.app.PendingIntent;
+          import android.appwidget.*;
+          import android.content.*;
+          import android.widget.RemoteViews;
+          import java.time.*;
+
+          public class Wg extends AppWidgetProvider {
+            @Override public void onUpdate(Context c, AppWidgetManager m, int[] ids) { update(c); }
+
+            static String clock(long ms) {
+              LocalTime t = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalTime();
+              return Main.time(t.getHour() * 60 + t.getMinute());
+            }
+
+            static void update(Context c) {
+              long now = System.currentTimeMillis();
+              String prayer = "";
+              for (int d = 0; d < 2 && prayer.isEmpty(); d++)
+                for (int i = 0; i < 5; i++) {
+                  long at = Rx.prayer(c, LocalDate.now().plusDays(d), i);
+                  if (at > now) { prayer = Rx.PRAYERS[i] + " " + clock(at); break; }
+                }
+              long best = Long.MAX_VALUE;
+              String task = "لا توجد مهمة قادمة";
+              for (Rx.Ev v : Rx.events(c))
+                if (!v.pray && v.base > now && v.base < best && !Rx.p(c).getBoolean(v.key, false)) {
+                  best = v.base;
+                  task = v.name + " " + clock(v.base);
+                }
+              RemoteViews r = new RemoteViews(c.getPackageName(), R.layout.widget);
+              r.setTextViewText(R.id.w, "الصلاة الجاية: " + prayer + "\nالمهمة الجاية: " + task);
+              r.setOnClickPendingIntent(R.id.w, PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE));
+              AppWidgetManager.getInstance(c).updateAppWidget(new ComponentName(c, Wg.class), r);
+            }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <application android:label="رتّب يومك" android:icon="@drawable/appicon" android:supportsRtl="true" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <receiver android:name=".Rx" android:exported="false">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+              <receiver android:name=".Wg" android:exported="false">
+                <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget"/>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/zoom/rattib/Rx.java <<'EOF'
+          package com.zoom.rattib;
+          import android.app.*;
+          import android.content.*;
+          import java.time.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class Rx extends BroadcastReceiver {
+            static final long STEP = 300000L;
+            static final String[] PRAYERS = {"الفجر","الظهر","العصر","المغرب","العشاء"};
+
+            static SharedPreferences p(Context c) { return c.getSharedPreferences("d", 0); }
+
+            static JSONArray tasks(Context c) {
+              try { return new JSONArray(p(c).getString("tasks", "[]")); }
+              catch (JSONException e) { return new JSONArray(); }
+            }
+
+            static double sin(double d) { return Math.sin(Math.toRadians(d)); }
+            static double cos(double d) { return Math.cos(Math.toRadians(d)); }
+
+            static long prayer(Context c, LocalDate date, int i) {
+              double lat = p(c).getFloat("lat", 36.3706f), lng = p(c).getFloat("lng", 37.5164f);
+              double d = date.toEpochDay() - 10957.125;
+              double g = 357.529 + 0.98560028 * d, q = 280.459 + 0.98564736 * d;
+              double L = q + 1.915 * sin(g) + 0.020 * sin(2 * g), e = 23.439 - 0.00000036 * d;
+              double dec = Math.toDegrees(Math.asin(sin(e) * sin(L)));
+              double ra = Math.toDegrees(Math.atan2(cos(e) * sin(L), cos(L))) / 15;
+              double eq = ((q / 15 - ra) % 24 + 24) % 24;
+              if (eq > 12) eq -= 24;
+              ZoneOffset zone = ZoneId.systemDefault().getRules().getOffset(date.atTime(12, 0).toInstant(ZoneOffset.UTC));
+              double noon = 12 + zone.getTotalSeconds() / 3600.0 - lng / 15 - eq;
+              double asr = Math.toDegrees(Math.atan(1 / (1 + Math.tan(Math.toRadians(Math.abs(lat - dec))))));
+              double[] alt = {-18, 0, asr, -0.833, -17};
+              double h = noon;
+              if (i != 1) {
+                double t = Math.toDegrees(Math.acos((sin(alt[i]) - sin(lat) * sin(dec)) / (cos(lat) * cos(dec)))) / 15;
+                h = i == 0 ? noon - t : noon + t;
+              }
+              return date.atStartOfDay().toInstant(zone).toEpochMilli() + Math.round(h * 60) * 60000L;
+            }
+
+            static class Ev {
+              int id, count; String name, key; long base, step = STEP; boolean pray;
+            }
+
+            static List<Ev> events(Context c) {
+              List<Ev> list = new ArrayList<>();
+              SharedPreferences s = p(c);
+              JSONArray a = tasks(c);
+              LocalDate today = LocalDate.now();
+              for (int n = -1; n <= 7; n++) {
+                LocalDate day = today.plusDays(n);
+                for (int i = 0; i < 5; i++) {
+                  Ev v = new Ev();
+                  v.id = i + 1; v.pray = true; v.name = PRAYERS[i];
+                  v.count = s.getInt("cnt" + i, 5);
+                  v.base = prayer(c, day, i) + s.getInt("off" + i, -10) * 60000L;
+                  v.key = "done_" + v.id + "_" + day;
+                  if (v.base >= s.getLong("pc" + i, 0)) list.add(v);
+                }
+                for (int i = 0; i < a.length(); i++) {
+                  JSONObject o = a.optJSONObject(i);
+                  if (!o.has("date") && (o.optInt("days") & (1 << (day.getDayOfWeek().getValue() - 1))) == 0) continue;
+                  Ev v = new Ev();
+                  v.id = o.optInt("id"); v.name = o.optString("name"); v.count = 288;
+                  if (o.has("date")) {
+                    if (!o.optString("date").equals(day.toString())) continue;
+                    int from = o.optInt("min"), to = o.optInt("to");
+                    v.count = o.optInt("count", 1);
+                    if (v.count > 1) v.step = Math.max(60000L, (to - from) * 60000L / (v.count - 1));
+                    v.base = day.atTime(from / 60, from % 60).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                    v.key = "done_" + v.id + "_" + day;
+                    list.add(v);
+                    continue;
+                  }
+                  int m = o.optInt("min");
+                  v.base = day.atTime(m / 60, m % 60).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                  v.key = "done_" + v.id + "_" + day;
+                  if (v.base >= o.optLong("created")) list.add(v);
+                }
+              }
+              for (Ev v : list) {
+                long z = s.getLong("snz_" + v.key, 0);
+                if (z > 0) v.base = z;
+              }
+              return list;
+            }
+
+            static boolean quiet(Context c, long at) {
+              int from = p(c).getInt("qf", 0), to = p(c).getInt("qt", 0);
+              LocalTime t = Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()).toLocalTime();
+              int m = t.getHour() * 60 + t.getMinute();
+              return from <= to ? m >= from && m < to : m >= from || m < to;
+            }
+            static void schedule(Context c, long after) {
+              Wg.update(c);
+              long best = Long.MAX_VALUE;
+              for (Ev v : events(c)) {
+                if (p(c).getBoolean(v.key, false)) continue;
+                long k = after < v.base ? 0 : (after - v.base) / v.step + 1;
+                if (k < v.count) best = Math.min(best, v.base + k * v.step);
+              }
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              PendingIntent pi = PendingIntent.getBroadcast(c, 0, new Intent(c, Rx.class).setAction("tick").putExtra("at", best),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              am.cancel(pi);
+              if (best == Long.MAX_VALUE) return;
+              PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
+              if (Build.ok(am)) am.setAlarmClock(new AlarmManager.AlarmClockInfo(best, open), pi);
+              else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, best, pi);
+            }
+
+            static class Build {
+              static boolean ok(AlarmManager am) {
+                return android.os.Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms();
+              }
+            }
+
+            static void done(Context c, String key, int id) {
+              p(c).edit().putBoolean(key, true).apply();
+              c.getSystemService(NotificationManager.class).cancel(id);
+              schedule(c, System.currentTimeMillis());
+            }
+
+            @Override public void onReceive(Context c, Intent in) {
+              String act = in.getAction();
+              if ("snooze".equals(act)) {
+                p(c).edit().putLong("snz_" + in.getStringExtra("key"), System.currentTimeMillis() + 900000L).apply();
+                c.getSystemService(NotificationManager.class).cancel(in.getIntExtra("id", 0));
+                schedule(c, System.currentTimeMillis());
+                return;
+              }
+              if ("done".equals(act)) { done(c, in.getStringExtra("key"), in.getIntExtra("id", 0)); return; }
+              if (!"tick".equals(act)) { schedule(c, System.currentTimeMillis()); return; }
+              long at = in.getLongExtra("at", 0);
+              NotificationManager nm = c.getSystemService(NotificationManager.class);
+              NotificationChannel ch = new NotificationChannel("r", "التذكيرات", NotificationManager.IMPORTANCE_HIGH);
+              ch.enableVibration(true);
+              nm.createNotificationChannel(ch);
+              for (Ev v : events(c)) {
+                long diff = at - v.base;
+                if (diff < 0 || diff % v.step != 0 || diff / v.step >= v.count || p(c).getBoolean(v.key, false)) continue;
+                PendingIntent ok = PendingIntent.getBroadcast(c, v.id,
+                    new Intent(c, Rx.class).setAction("done").putExtra("key", v.key).putExtra("id", v.id),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                if (!v.pray && quiet(c, at)) continue;
+                PendingIntent later = PendingIntent.getBroadcast(c, v.id,
+                    new Intent(c, Rx.class).setAction("snooze").putExtra("key", v.key).putExtra("id", v.id),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, Main.class), PendingIntent.FLAG_IMMUTABLE);
+                nm.notify(v.id, new Notification.Builder(c, "r")
+                    .setSmallIcon(R.drawable.icon)
+                    .setContentTitle(v.pray ? "صلاة " + v.name : v.name)
+                    .setContentText(v.pray ? "حان وقت التذكير بالصلاة" : "قوم سوي هالشغلة")
+                    .setContentIntent(open)
+                    .addAction(new Notification.Action.Builder(null, v.pray ? "صليت" : "سويتها", ok).build())
+                    .addAction(new Notification.Action.Builder(null, "أجّلها ربع ساعة", later).build())
+                    .build());
+              }
+              schedule(c, Math.max(at, System.currentTimeMillis()));
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/zoom/rattib/Main.java <<'EOF'
+          package com.zoom.rattib;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.location.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+          import java.time.*;
+          import java.time.chrono.HijrahDate;
+          import java.time.format.DateTimeFormatter;
+          import java.util.*;
+          import org.json.*;
+
+          public class Main extends Activity {
+            static final int GOLD = Color.rgb(212,175,55), GREEN = Color.rgb(31,122,82);
+            static final String[] DAYS = {"الإثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت","الأحد"};
+            String section = "الصلاة";
+            volatile boolean loading;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              SharedPreferences s = Rx.p(this);
+              if (!s.contains("pc0")) {
+                SharedPreferences.Editor e = s.edit();
+                for (int i = 0; i < 5; i++) e.putLong("pc" + i, System.currentTimeMillis());
+                e.apply();
+              }
+              requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS", "android.permission.ACCESS_COARSE_LOCATION"}, 1);
+              PowerManager pm = getSystemService(PowerManager.class);
+              if (!pm.isIgnoringBatteryOptimizations(getPackageName()))
+                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+            }
+
+            @Override public void onResume() { super.onResume(); refresh(); locate(); weather(); }
+
+            @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) { locate(); }
+
+            void refresh() { Rx.schedule(this, System.currentTimeMillis()); draw(); }
+
+            static String time(int m) {
+              int h = m / 60 % 12;
+              return String.format(Locale.US, "%d:%02d %s", h == 0 ? 12 : h, m % 60, m < 720 ? "ص" : "م");
+            }
+
+            List<String> sections() {
+              List<String> l = new ArrayList<>(Arrays.asList("الصلاة","الطقس","🎲 عشوائي","شغل","تعلّم","قرآن","فراغ","مسلسل"));
+              for (String x : Rx.p(this).getString("secs", "").split("\n")) if (!x.isEmpty()) l.add(x);
+              return l;
+            }
+
+            TextView text(String t, int size, int color) {
+              TextView v = new TextView(this);
+              v.setText(t); v.setTextSize(size); v.setTextColor(color); v.setPadding(24, 8, 24, 8);
+              return v;
+            }
+
+            Button button(String t, int color, View.OnClickListener l) {
+              Button v = new Button(this);
+              v.setText(t); v.setTextColor(Color.WHITE); v.setOnClickListener(l);
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(color); g.setCornerRadius(40);
+              v.setBackground(g);
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+              p.setMargins(8, 8, 8, 8);
+              v.setLayoutParams(p);
+              return v;
+            }
+
+            void draw() {
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+              root.setFitsSystemWindows(true);
+              root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{Color.rgb(15,61,46), Color.rgb(4,18,13)}));
+              root.addView(text("رتّب يومك", 26, GOLD));
+              LocalDate today = LocalDate.now();
+              Locale ar = new Locale("ar");
+              root.addView(text(DAYS[today.getDayOfWeek().getValue() - 1] + " " + today + "  •  "
+                  + DateTimeFormatter.ofPattern("d MMMM y", ar).format(HijrahDate.from(today)), 14, Color.LTGRAY));
+
+              progress(root, today);
+              LinearLayout list = new LinearLayout(this);
+              list.setOrientation(LinearLayout.VERTICAL);
+              SharedPreferences s = Rx.p(this);
+                        String now = weatherNow();
+          if (!now.isEmpty()) root.addView(text(now, 18, Color.WHITE));
+          if (section.equals("الطقس")) {
+            weatherWeek(list);
+          } else if (section.equals("🎲 عشوائي")) {
+            JSONArray a = Rx.tasks(this);
+            for (int n = 0; n < a.length(); n++) {
+              JSONObject o = a.optJSONObject(n);
+              if (!o.has("date") || o.optString("date").compareTo(today.toString()) < 0) continue;
+              final int index = n;
+              String day = o.optString("date");
+              row(list, o.optString("name") + "\n" + (day.equals(today.toString()) ? "اليوم" : "بكرا") + " من " + time(o.optInt("min"))
+                  + " لـ " + time(o.optInt("to")) + " • " + o.optInt("count") + " مرات",
+                  "done_" + o.optInt("id") + "_" + day, o.optInt("id"), "سويتها",
+                  v -> new AlertDialog.Builder(this).setItems(new String[]{"حذف"}, (d, w) -> { a.remove(index); save(a); }).show());
+            }
+            list.addView(button("+ مهمة عشوائية", GREEN, v -> randomTask()));
+          } else if (section.equals("الصلاة")) {
+                for (int n = 0; n < 5; n++) {
+                  final int i = n;
+                  Instant at = Instant.ofEpochMilli(Rx.prayer(this, today, i));
+                  LocalTime t = at.atZone(ZoneId.systemDefault()).toLocalTime();
+                  int off = s.getInt("off" + i, -10);
+                  String info = Rx.PRAYERS[i] + "   " + time(t.getHour() * 60 + t.getMinute()) + "\nالتنبيه "
+                      + (off < 0 ? "قبل" : "بعد") + " بـ" + Math.abs(off) + " دقيقة • " + s.getInt("cnt" + i, 5) + " مرات";
+                  row(list, info, "done_" + (i + 1) + "_" + today, i + 1, "صليت", v -> editPrayer(i));
+                }
+              } else {
+                JSONArray a = Rx.tasks(this);
+                for (int n = 0; n < a.length(); n++) {
+                  JSONObject o = a.optJSONObject(n);
+                  if (!o.optString("sec").equals(section)) continue;
+                  StringBuilder d = new StringBuilder();
+                  if (o.optInt("days") == 127) d.append("كل يوم");
+                  else for (int i = 0; i < 7; i++) if ((o.optInt("days") & (1 << i)) != 0) d.append(DAYS[i]).append(' ');
+                  final int index = n;
+                  row(list, o.optString("name") + "   " + time(o.optInt("min")) + "\n" + d,
+                      "done_" + o.optInt("id") + "_" + today, o.optInt("id"), "سويتها", v -> menu(index));
+                }
+                list.addView(button("⚡ مهام جاهزة", GOLD, v -> presets()));
+                list.addView(button("+ مهمة بقسم " + section, GREEN, v -> editTask(-1)));
+              }
+              list.addView(button("🌙 ساعات الهدوء", Color.rgb(20,40,32), v -> quietDialog()));
+              ScrollView sv = new ScrollView(this);
+              sv.addView(list);
+              root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
+
+              LinearLayout bar = new LinearLayout(this);
+              for (String x : sections())
+                bar.addView(button(x, x.equals(section) ? GREEN : Color.rgb(20,40,32), v -> { section = x; draw(); }));
+              bar.addView(button("+ قسم", GOLD, v -> addSection()));
+              HorizontalScrollView hs = new HorizontalScrollView(this);
+              hs.addView(bar);
+              root.addView(hs);
+              setContentView(root);
+            }
+
+            void row(LinearLayout list, String info, String key, int id, String label, View.OnClickListener tap) {
+              LinearLayout card = new LinearLayout(this);
+              card.setOrientation(LinearLayout.VERTICAL);
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(Color.rgb(18,52,40)); g.setCornerRadius(36);
+              card.setBackground(g);
+              card.setPadding(20, 20, 20, 20);
+              card.addView(text(info, 18, Color.WHITE));
+              boolean done = Rx.p(this).getBoolean(key, false);
+              card.addView(button(done ? "✓ خلصت" : label, done ? Color.DKGRAY : GREEN, v -> { Rx.done(this, key, id); draw(); }));
+              card.setOnClickListener(tap);
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+              p.setMargins(24, 12, 24, 12);
+              list.addView(card, p);
+            }
+
+            EditText field(String hint, String value, int type) {
+              EditText e = new EditText(this);
+              e.setHint(hint); e.setText(value); e.setInputType(type);
+              return e;
+            }
+
+            void editPrayer(int i) {
+              SharedPreferences s = Rx.p(this);
+              int off = s.getInt("off" + i, -10);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              CheckBox before = new CheckBox(this);
+              before.setText("قبل الأذان (بدون صح = بعده)");
+              before.setChecked(off < 0);
+              EditText min = field("كم دقيقة", "" + Math.abs(off), InputType.TYPE_CLASS_NUMBER);
+              EditText cnt = field("كم مرة ينبهني", "" + s.getInt("cnt" + i, 5), InputType.TYPE_CLASS_NUMBER);
+              box.addView(before);
+              box.addView(text("كم دقيقة", 14, GOLD)); box.addView(min);
+              box.addView(text("عدد التنبيهات", 14, GOLD)); box.addView(cnt);
+              new AlertDialog.Builder(this).setTitle(Rx.PRAYERS[i]).setView(box).setPositiveButton("حفظ", (d, w) -> {
+                int m = Math.min(number(min), 120);
+                s.edit().putInt("off" + i, before.isChecked() ? -m : m)
+                    .putInt("cnt" + i, Math.min(number(cnt), 20))
+                    .putLong("pc" + i, System.currentTimeMillis()).apply();
+                refresh();
+              }).show();
+            }
+
+            static int number(EditText e) {
+              try { return Integer.parseInt(e.getText().toString().trim()); }
+              catch (NumberFormatException x) { return 0; }
+            }
+
+            void randomTask() {
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              EditText name = field("شو أذكرك؟", "", InputType.TYPE_CLASS_TEXT);
+              EditText cnt = field("كم مرة أذكرك؟", "3", InputType.TYPE_CLASS_NUMBER);
+              box.addView(name);
+              box.addView(text("عدد التذكيرات", 14, GOLD));
+              box.addView(cnt);
+              new AlertDialog.Builder(this).setTitle("مهمة عشوائية").setView(box).setPositiveButton("التالي", (d, w) -> {
+                Toast.makeText(this, "من أي ساعة؟", Toast.LENGTH_SHORT).show();
+                new TimePickerDialog(this, (a1, h1, m1) -> {
+                  Toast.makeText(this, "لأي ساعة؟", Toast.LENGTH_SHORT).show();
+                  new TimePickerDialog(this, (a2, h2, m2) -> {
+                    int from = h1 * 60 + m1, to = h2 * 60 + m2;
+                    if (to <= from) {
+                      Toast.makeText(this, "وقت النهاية لازم يكون بعد البداية", Toast.LENGTH_LONG).show();
+                      return;
+                    }
+                    LocalTime t = LocalTime.now();
+                    LocalDate day = LocalDate.now();
+                    if (to <= t.getHour() * 60 + t.getMinute()) day = day.plusDays(1);
+                    try {
+                      int id = Rx.p(this).getInt("next", 100);
+                      JSONArray a = Rx.tasks(this);
+                      a.put(new JSONObject().put("id", id).put("sec", "🎲 عشوائي").put("name", name.getText().toString())
+                          .put("date", day.toString()).put("min", from).put("to", to)
+                          .put("count", Math.max(1, Math.min(number(cnt), 20))));
+                      Rx.p(this).edit().putInt("next", id + 1).apply();
+                      save(a);
+                    } catch (JSONException e) { throw new RuntimeException(e); }
+                  }, h1, m1, false).show();
+                }, 16, 0, false).show();
+              }).show();
+            }
+
+            void locate() {
+              if (checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") != 0) return;
+              LocationManager lm = getSystemService(LocationManager.class);
+              String provider = LocationManager.NETWORK_PROVIDER;
+              if (!lm.getAllProviders().contains(provider)) return;
+              Location last = lm.getLastKnownLocation(provider);
+              if (last != null) useLocation(last);
+              if (lm.isProviderEnabled(provider)) lm.requestSingleUpdate(provider, new LocationListener() {
+                public void onLocationChanged(Location l) { useLocation(l); }
+                public void onStatusChanged(String p, int st, Bundle b) {}
+                public void onProviderEnabled(String p) {}
+                public void onProviderDisabled(String p) {}
+              }, Looper.getMainLooper());
+            }
+
+            void useLocation(Location l) {
+              float lat = (float) l.getLatitude(), lng = (float) l.getLongitude();
+              SharedPreferences s = Rx.p(this);
+              boolean moved = Math.abs(lat - s.getFloat("lat", 36.3706f)) > 0.02 || Math.abs(lng - s.getFloat("lng", 37.5164f)) > 0.02;
+              if (moved) {
+                s.edit().putFloat("lat", lat).putFloat("lng", lng).remove("wxAt").apply();
+                refresh();
+              }
+              weather();
+            }
+
+            void weather() {
+              SharedPreferences s = Rx.p(this);
+              if (loading || System.currentTimeMillis() - s.getLong("wxAt", 0) < 3600000L) return;
+              loading = true;
+              String url = "https://api.open-meteo.com/v1/forecast?latitude=" + s.getFloat("lat", 36.3706f)
+                  + "&longitude=" + s.getFloat("lng", 37.5164f)
+                  + "&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto";
+              new Thread(() -> {
+                try (java.io.InputStream in = new java.net.URL(url).openStream()) {
+                  String json = new Scanner(in, "UTF-8").useDelimiter("\\A").next();
+                  s.edit().putString("wx", json).putLong("wxAt", System.currentTimeMillis()).apply();
+                  runOnUiThread(() -> { loading = false; draw(); });
+                } catch (Exception e) {
+                  loading = false;
+                }
+              }).start();
+            }
+
+            static String sky(int code) {
+              if (code == 0) return "☀️ صحو";
+              if (code <= 3) return "⛅ غيوم";
+              if (code <= 48) return "🌫 ضباب";
+              if (code <= 67) return "🌧 مطر";
+              if (code <= 77) return "❄️ ثلج";
+              if (code <= 82) return "🌦 زخات";
+              if (code <= 86) return "❄️ ثلج";
+              return "⛈ عواصف";
+            }
+
+            String weatherNow() {
+              try {
+                JSONObject c = new JSONObject(Rx.p(this).getString("wx", "{}")).getJSONObject("current");
+                return "هلأ: " + Math.round(c.getDouble("temperature_2m")) + "°  " + sky(c.getInt("weather_code"));
+              } catch (JSONException e) { return ""; }
+            }
+
+            void weatherWeek(LinearLayout list) {
+              try {
+                JSONObject d = new JSONObject(Rx.p(this).getString("wx", "{}")).getJSONObject("daily");
+                for (int i = 0; i < d.getJSONArray("time").length(); i++) {
+                  LocalDate day = LocalDate.parse(d.getJSONArray("time").getString(i));
+                  list.addView(text(DAYS[day.getDayOfWeek().getValue() - 1] + "  " + sky(d.getJSONArray("weather_code").getInt(i))
+                      + "\nالعظمى " + Math.round(d.getJSONArray("temperature_2m_max").getDouble(i))
+                      + "°  الصغرى " + Math.round(d.getJSONArray("temperature_2m_min").getDouble(i))
+                      + "°  احتمال المطر " + d.getJSONArray("precipitation_probability_max").optInt(i) + "%", 17, Color.WHITE));
+                }
+                list.addView(text("المصدر: Open-Meteo", 12, Color.GRAY));
+              } catch (Exception e) {
+                list.addView(text("شغّل الإنترنت والموقع ليظهر الطقس", 17, Color.WHITE));
+              }
+            }
+
+
+            void progress(LinearLayout root, LocalDate today) {
+              SharedPreferences s = Rx.p(this);
+              int total = 5, done = 0;
+              for (int i = 1; i <= 5; i++) if (s.getBoolean("done_" + i + "_" + today, false)) done++;
+              JSONArray a = Rx.tasks(this);
+              for (int n = 0; n < a.length(); n++) {
+                JSONObject o = a.optJSONObject(n);
+                boolean mine = o.has("date") ? o.optString("date").equals(today.toString())
+                    : (o.optInt("days") & (1 << (today.getDayOfWeek().getValue() - 1))) != 0;
+                if (!mine) continue;
+                total++;
+                if (s.getBoolean("done_" + o.optInt("id") + "_" + today, false)) done++;
+              }
+              root.addView(text("إنجاز اليوم: " + done + " من " + total, 14, GOLD));
+              ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+              bar.setMax(total);
+              bar.setProgress(done);
+              root.addView(bar);
+            }
+
+            void quietDialog() {
+              SharedPreferences s = Rx.p(this);
+              new AlertDialog.Builder(this).setTitle("ساعات الهدوء (للمهام فقط)")
+                  .setPositiveButton("تحديد", (d, w) -> {
+                    Toast.makeText(this, "من أي ساعة؟", Toast.LENGTH_SHORT).show();
+                    new TimePickerDialog(this, (a, h1, m1) -> {
+                      Toast.makeText(this, "لأي ساعة؟", Toast.LENGTH_SHORT).show();
+                      new TimePickerDialog(this, (b, h2, m2) ->
+                          s.edit().putInt("qf", h1 * 60 + m1).putInt("qt", h2 * 60 + m2).apply(), 7, 0, false).show();
+                    }, 23, 0, false).show();
+                  })
+                  .setNegativeButton("إلغاء الهدوء", (d, w) -> s.edit().remove("qf").remove("qt").apply())
+                  .show();
+            }
+
+            void presets() {
+              String[] names = {"قرآن ربع ساعة", "برمجة ساعة", "تعلّم شي جديد نص ساعة", "حلقة مسلسل", "وقت فراغ"};
+              String[] secs = {"قرآن", "تعلّم", "تعلّم", "مسلسل", "فراغ"};
+              new AlertDialog.Builder(this).setTitle("اختار مهمة").setItems(names, (d, w) ->
+                  new TimePickerDialog(this, (tp, h, m) -> {
+                    try {
+                      int id = Rx.p(this).getInt("next", 100);
+                      JSONArray a = Rx.tasks(this);
+                      a.put(new JSONObject().put("id", id).put("sec", secs[w]).put("name", names[w])
+                          .put("min", h * 60 + m).put("days", 127).put("created", System.currentTimeMillis() - 60000));
+                      Rx.p(this).edit().putInt("next", id + 1).apply();
+                      section = secs[w];
+                      save(a);
+                    } catch (JSONException e) { throw new RuntimeException(e); }
+                  }, 18, 0, false).show()).show();
+            }
+            void addSection() {
+              EditText name = field("اسم القسم", "", InputType.TYPE_CLASS_TEXT);
+              new AlertDialog.Builder(this).setTitle("قسم جديد").setView(name).setPositiveButton("إضافة", (d, w) -> {
+                String x = name.getText().toString().trim();
+                if (x.isEmpty() || sections().contains(x)) return;
+                Rx.p(this).edit().putString("secs", Rx.p(this).getString("secs", "") + x + "\n").apply();
+                section = x;
+                draw();
+              }).show();
+            }
+
+            void menu(int index) {
+              new AlertDialog.Builder(this).setItems(new String[]{"تعديل", "حذف"}, (d, w) -> {
+                if (w == 0) editTask(index);
+                else { JSONArray a = Rx.tasks(this); a.remove(index); save(a); }
+              }).show();
+            }
+
+            void editTask(int index) {
+              JSONObject old = index < 0 ? new JSONObject() : Rx.tasks(this).optJSONObject(index);
+              EditText name = field("اسم المهمة", old.optString("name", section), InputType.TYPE_CLASS_TEXT);
+              new AlertDialog.Builder(this).setTitle("المهمة").setView(name).setPositiveButton("التالي", (d, w) -> {
+                int m = old.optInt("min", 18 * 60);
+                new TimePickerDialog(this, (tp, h, mm) -> {
+                  boolean[] on = new boolean[7];
+                  for (int i = 0; i < 7; i++) on[i] = (old.optInt("days", 127) & (1 << i)) != 0;
+                  new AlertDialog.Builder(this).setTitle("الأيام")
+                      .setMultiChoiceItems(DAYS, on, (x, i, c) -> on[i] = c)
+                      .setPositiveButton("حفظ", (x, y) -> {
+                        int days = 0;
+                        for (int i = 0; i < 7; i++) if (on[i]) days |= 1 << i;
+                        try {
+                          int id = old.optInt("id", Rx.p(this).getInt("next", 100));
+                          JSONObject o = new JSONObject().put("id", id).put("sec", old.optString("sec", section))
+                              .put("name", name.getText().toString()).put("min", h * 60 + mm).put("days", days)
+                              .put("created", System.currentTimeMillis() - 60000);
+                          JSONArray a = Rx.tasks(this);
+                          if (index < 0) { a.put(o); Rx.p(this).edit().putInt("next", id + 1).apply(); }
+                          else a.put(index, o);
+                          save(a);
+                        } catch (JSONException e) { throw new RuntimeException(e); }
+                      }).show();
+                }, m / 60, m % 60, false).show();
+              }).show();
+            }
+
+            void save(JSONArray a) {
+              Rx.p(this).edit().putString("tasks", a.toString()).apply();
+              refresh();
+            }
+          }
+          EOF
+      - name: Sign and build
+        env:
+          KSB: ${{ secrets.KEYSTORE_BASE64 }}
+          KSP: ${{ secrets.KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.KEY_ALIAS }}
+          KP: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          test -n "$KSB" || { echo "KEYSTORE_BASE64 secret is missing"; exit 1; }
+          echo "$KSB" | base64 -d > key.jks
+          gradle :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk rattib-yawmak.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" rattib-yawmak.apk --repo "$GITHUB_REPOSITORY" --title "رتّب يومك $GITHUB_RUN_NUMBER" --notes "APK"
